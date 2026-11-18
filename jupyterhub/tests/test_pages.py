@@ -120,6 +120,19 @@ async def test_admin_version(app):
     assert "version_footer" in r.text
 
 
+async def test_admin_limit_not_reflected(app):
+    cookies = await app.login_user('admin')
+    payload = '");alert(1);//'
+    r = await get_page(
+        f'admin?{urlencode({"limit": payload})}',
+        app,
+        cookies=cookies,
+        allow_redirects=False,
+    )
+    r.raise_for_status()
+    assert payload not in r.text
+
+
 @pytest.mark.parametrize('sort', ['running', 'last_activity', 'admin', 'name'])
 async def test_admin_sort(app, sort):
     cookies = await app.login_user('admin')
