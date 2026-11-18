@@ -97,8 +97,10 @@ class LoginHandler(BaseHandler):
 
     def render_template(self, name, **ns):
         # intercept error page rendering for form submissions
+        # 403.html is the CS-jupyterhub custom error page, which write_error
+        # picks over error.html for xsrf failures
         if (
-            name == "error.html"
+            name in ("error.html", "403.html")
             and self.request.method.lower() == "post"
             and self.request.headers.get("Sec-Fetch-Mode", "navigate") == "navigate"
         ):
