@@ -245,7 +245,12 @@
           if (!returnOnError) {
             return;
           }
-          $('#return-on-error a').attr('href', returnOnError);
+          const returnOnErrorURL = new URL(returnOnError, window.location.href);
+          // reject javascript: and other non-navigational schemes
+          if (returnOnErrorURL.protocol !== 'http:' && returnOnErrorURL.protocol !== 'https:') {
+            return;
+          }
+          $('#return-on-error a').attr('href', returnOnErrorURL.href);
           $('#return-on-error').show();
         }
       </script>
