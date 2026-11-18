@@ -2,11 +2,14 @@
 
 import asyncio
 import sys
+from contextlib import nullcontext
+from functools import partial
 from unittest import mock
 from urllib.parse import parse_qs, urlencode, urlparse
 
 import pytest
 from bs4 import BeautifulSoup
+from tornado import web
 from tornado.httputil import url_concat
 
 from .. import orm, roles, scopes
@@ -722,12 +725,48 @@ async def test_page_with_token(app, user, url, token_in):
 async def test_login_fail(app):
     name = 'wash'
     base_url = public_url(app)
+    login_url = base_url + 'hub/login'
+    r = await async_requests.get(login_url)
+    r.raise_for_status()
+    xsrf = r.cookies['_xsrf']
+    r = await async_requests.get(login_url)
+    assert set(r.cookies.keys()).issubset({"_xsrf"})
+    r = await async_requests.post(
+        login_url,
+        data={'username': name, 'password': 'wrong', '_xsrf': xsrf},
+        allow_redirects=False,
+        cookies=r.cookies,
+    )
+    assert r.status_code == 403
+    assert set(r.cookies.keys()).issubset({"_xsrf"})
+    page = BeautifulSoup(r.content, "html.parser")
+    assert "Sign in" in page.text
+    login = page.find("form")
+    login_error = login.find(class_="login_error")
+    assert login_error
+    assert "Invalid user" in login_error.text
+
+
+async def test_login_fail_xsrf_expired(app):
+    name = 'wash'
+    base_url = public_url(app)
     r = await async_requests.post(
         base_url + 'hub/login',
-        data={'username': name, 'password': 'wrong'},
+        data={
+            'username': name,
+            'password': name,
+            '_xsrf': "wrong",
+        },
         allow_redirects=False,
     )
+    assert r.status_code == 403
     assert set(r.cookies.keys()).issubset({"_xsrf"})
+    page = BeautifulSoup(r.content, "html.parser")
+    assert "Sign in" in page.text
+    login = page.find("form")
+    login_error = login.find(class_="login_error")
+    assert login_error
+    assert "Try again" in login_error.text
 
 
 @pytest.mark.parametrize(
@@ -784,6 +823,11 @@ async def test_login_strip(app, form_user, auth_user, form_password):
         (False, '//other.domain', '', None),
         (False, '///other.domain/triple', '', None),
         (False, '\\\\other.domain/backslashes', '', None),
+        # preserve path when host matches
+        (False, 'HOST/other.domain/', '/other.domain/', None),
+        (False, 'HOST//other.domain/', '/other.domain/', None),
+        (False, 'HOST///other.domain/', '/other.domain/', None),
+        (False, 'HOST////other.domain/', '/other.domain/', None),
         # params are handled correctly (ignored if ?next= specified)
         (
             True,
@@ -797,10 +841,16 @@ async def test_login_strip(app, form_user, auth_user, form_password):
     ],
 )
 async def test_login_redirect(app, running, next_url, location, params):
+    if 'HOST' in next_url:
+        next_url = next_url.replace('HOST', public_host(app))
+        print(next_url)
+
     cookies = await app.login_user('river')
     user = app.users['river']
     if location:
-        location = ujoin(app.base_url, location)
+        if not urlparse(next_url).netloc:
+            # add base url to expectation if next_url doesn't include host
+            location = ujoin(app.base_url, location)
     elif running:
         # location not specified,
         location = user.url
@@ -1020,17 +1070,17 @@ async def test_login_no_allowed_adds_user(app):
     assert mock_add_user.mock_calls == [mock.call(user)]
 
 
-async def test_static_files(app):
+@pytest.mark.parametrize('http_method', ['head', 'get'])
+async def test_static_files(app, http_method):
+    send_request = getattr(async_requests, http_method)
     base_url = ujoin(public_host(app), app.hub.base_url)
-    r = await async_requests.get(ujoin(base_url, 'logo'))
+    r = await send_request(ujoin(base_url, 'logo'))
     r.raise_for_status()
     assert r.headers['content-type'] == 'image/png'
-    r = await async_requests.get(
-        ujoin(base_url, 'static', 'images', 'jupyterhub-80.png')
-    )
+    r = await send_request(ujoin(base_url, 'static', 'images', 'jupyterhub-80.png'))
     r.raise_for_status()
     assert r.headers['content-type'] == 'image/png'
-    r = await async_requests.get(ujoin(base_url, 'static', 'css', 'style.min.css'))
+    r = await send_request(ujoin(base_url, 'static', 'css', 'style.min.css'))
     r.raise_for_status()
     assert r.headers['content-type'] == 'text/css'
 
@@ -1060,7 +1110,7 @@ async def test_oauth_token_page(app):
 
 @pytest.mark.parametrize("error_status", [503, 404])
 async def test_proxy_error(app, error_status):
-    r = await get_page('/error/%i' % error_status, app)
+    r = await get_page(f'/error/{error_status}', app)
     assert r.status_code == 200
 
 
@@ -1335,3 +1385,150 @@ async def test_services_nav_links(
         assert service.href in nav_urls
     else:
         assert service.href not in nav_urls
+
+
+class TeapotError(web.HTTPError):
+    text = "I'm a <🫖>"
+    html = "<b>🕸️🫖</b>"
+
+    def __init__(self, log_msg, kind="text"):
+        super().__init__(418, log_msg)
+        self.jupyterhub_message = self.text
+        if kind == "html":
+            self.jupyterhub_html_message = self.html
+
+
+def hook_fail_fast(spawner, kind):
+    if kind == "unhandled":
+        raise RuntimeError("unhandle me!!!")
+    raise TeapotError("log_msg", kind=kind)
+
+
+async def hook_fail_slow(spawner, kind):
+    await asyncio.sleep(1)
+    hook_fail_fast(spawner, kind)
+
+
+@pytest.mark.parametrize("speed", ["fast", "slow"])
+@pytest.mark.parametrize("kind", ["text", "html", "unhandled"])
+async def test_spawn_fails_custom_message(app, user, kind, speed):
+    if speed == 'slow':
+        speed_context = mock.patch.dict(
+            app.tornado_settings, {'slow_spawn_timeout': 0.1}
+        )
+        hook = hook_fail_slow
+    else:
+        speed_context = nullcontext()
+        hook = hook_fail_fast
+    # test the response when spawn fails before redirecting to progress
+    with mock.patch.dict(
+        app.config.Spawner, {"pre_spawn_hook": partial(hook, kind=kind)}
+    ), speed_context:
+        cookies = await app.login_user(user.name)
+        assert user.spawner.pre_spawn_hook
+        r = await get_page("spawn", app, cookies=cookies)
+        if speed == "slow":
+            # go through spawn_pending, render not_running.html
+            assert r.ok
+            assert "spawn-pending" in r.url
+            # wait for ready signal before checking next redirect
+            while user.spawner.active:
+                await asyncio.sleep(0.1)
+            app.log.info(
+                f"pending {user.spawner.active=}, {user.spawner._spawn_future=}"
+            )
+            # this should fetch the not-running page
+            app.log.info("getting again")
+            r = await get_page(
+                f"spawn-pending/{user.escaped_name}", app, cookies=cookies
+            )
+            target_class = "container"
+            unhandled_text = "Spawn failed"
+        else:
+            unhandled_text = "Unhandled error"
+            target_class = "error"
+        page = BeautifulSoup(r.content)
+        if kind == "unhandled":
+            assert r.status_code == 500
+        else:
+            assert r.status_code == 418
+        error = page.find(class_=target_class)
+        # check escaping properly
+        error_html = str(error)
+        if kind == "text":
+            assert "<🫖>" in error.text
+            assert "🕸️" not in error.text
+            assert "&lt;🫖&gt;" in error_html
+        elif kind == "html":
+            assert "<🫖>" not in error.text
+            assert "🕸️" in error.text
+            assert "<b>🕸️🫖</b>" in error_html
+        elif kind == "unhandled":
+            assert unhandled_text in error.text
+            assert "unhandle me" not in error.text
+        else:
+            raise ValueError(f"unexpected {kind=}")
+
+
+async def test_session_id(app):
+    # `cookies` is our request cookies
+    # `r.cookies` is the _new_ cookies set by any given response
+    cookies = await app.login_user('ursula')
+    # session id set on login
+    assert 'jupyterhub-session-id' in cookies
+    # cookie-authenticated request for any page without a session id
+    # sets a new session id cookie
+    cookies.pop("jupyterhub-session-id")
+    r = await async_requests.get(ujoin(public_url(app), "hub/token"), cookies=cookies)
+    assert r.ok
+    # requesting token page sets new session id and xsrf token
+    assert "_xsrf" in r.cookies
+    assert "jupyterhub-session-id" in r.cookies
+    for cookie in r.cookies:
+        cookies.pop(cookie.name, None)
+        cookies[cookie.name] = cookie.value
+
+    # second request for same page doesn't set any new cookies
+    r = await async_requests.get(ujoin(public_url(app), "hub/token"), cookies=cookies)
+    assert r.ok
+    assert not r.cookies
+
+    # POST a token with the cookies
+    r = await async_requests.post(
+        ujoin(public_url(app), f"hub/api/users/ursula/tokens?_xsrf={cookies['_xsrf']}"),
+        cookies=cookies,
+    )
+    assert r.ok
+    # request shouldn't set any new cookies
+    assert not r.cookies
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        # test one page, one api handler
+        # since they have separate write_error
+        "login",
+        "api/users",
+    ],
+)
+async def test_malformed_form(app, caplog, path):
+    r = await async_requests.post(
+        ujoin(public_url(app), "hub", path),
+        headers={"Content-Type": "multipart/form-data; boundary=---BOUNDARY"},
+        data="\r\n".join(
+            [
+                "---BOUNDARY",
+                "field1=value1",
+                "field2=value2",
+                "---BOUNDARY--",
+                "",
+            ]
+        ),
+    )
+    # tornado might validate form-data before calling prepare,
+    # which would lead to 400.
+    # seems to be a change in 6.5.0, but this is an implementation detail
+    # the main goal is no traceback.
+    assert r.status_code in {400, 403}
+    assert "Traceback" not in caplog.text

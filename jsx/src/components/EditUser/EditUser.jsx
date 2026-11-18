@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { useDispatch, useSelector } from "react-redux";
 import PropTypes from "prop-types";
-import { Link, useLocation, useNavigate } from "react-router-dom";
+import { Link, useLocation, useNavigate } from "react-router";
 import { Button, Card } from "react-bootstrap";
 import { MainContainer } from "../../util/layout";
 
@@ -38,7 +38,7 @@ const EditUser = (props) => {
   var { username, mail_address, has_admin } = location.state;
 
   var [updatedUsername, setUpdatedUsername] = useState(""),
-      [updatedMailAddress, setUpdatedMailAddress] = useState(mail_address),
+    [updatedMailAddress, setUpdatedMailAddress] = useState(mail_address),
     [admin, setAdmin] = useState(has_admin);
 
   return (
@@ -112,7 +112,7 @@ const EditUser = (props) => {
                   username,
                   updatedUsername != "" ? updatedUsername : username,
                   updatedMailAddress,
-                  admin
+                  admin,
                 )
                   .then((data) => {
                     data.status < 300

@@ -24,6 +24,7 @@ from ..roles import assign_default_roles
 from ..scopes import needs_scope
 from ..user import User
 from ..utils import (
+    format_exception,
     isoformat,
     iterate_until,
     maybe_future,
@@ -92,7 +93,7 @@ class UserListAPIHandler(APIHandler):
         user = self.users[orm_user]
         return any(spawner.ready for spawner in user.spawners.values())
 
-    @needs_scope('list:users')
+    @needs_scope('list:users', post_filter=True)
     def get(self):
         state_filter = self.get_argument("state", None)
         name_filter = self.get_argument("name_filter", None)
@@ -206,9 +207,7 @@ class UserListAPIHandler(APIHandler):
         user_list = []
         for u in query:
             if post_filter is None or post_filter(u):
-                user_model = self.user_model(
-                    u
-                )
+                user_model = self.user_model(u)
                 if user_model:
                     user_list.append(user_model)
 
@@ -262,7 +261,7 @@ class UserListAPIHandler(APIHandler):
             raise web.HTTPError(400, msg)
 
         if not to_create:
-            raise web.HTTPError(409, "All %i users already exist" % len(usernames))
+            raise web.HTTPError(409, f"All {len(usernames)} users already exist")
 
         created = []
         for name in to_create:
@@ -372,14 +371,19 @@ class UserAPIHandler(APIHandler):
             raise web.HTTPError(404)
         data = self.get_json_body()
         self._check_user_model(data)
+        new_name = None
         if 'name' in data and data['name'] != user_name:
             # check if the new name is already taken inside db
-            if self.find_user(data['name']):
+            new_name = self.authenticator.normalize_username(data["name"])
+            if not self.authenticator.validate_username(new_name):
                 raise web.HTTPError(
                     400,
-                    "User {} already exists, username must be unique".format(
-                        data['name']
-                    ),
+                    f"Invalid username: {new_name}",
+                )
+            if self.find_user(new_name):
+                raise web.HTTPError(
+                    400,
+                    f"User {new_name} already exists, username must be unique",
                 )
 
         if not self.current_user.admin:
@@ -388,6 +392,12 @@ class UserAPIHandler(APIHandler):
             if 'admin' in data and data['admin']:
                 raise web.HTTPError(403, "Only admins can grant admin permissions")
         for key, value in data.items():
+            if key == 'name':
+                if not new_name:
+                    # no change
+                    continue
+                # already normalized and validated
+                value = new_name
             value_s = "..." if key == "auth_state" else repr(value)
             self.log.info(
                 f"{self.current_user.name} setting {key}={value_s} for {user.name}"
@@ -480,7 +490,7 @@ class UserTokenListAPIHandler(APIHandler):
         user = self.find_user(user_name)
         kind = 'user' if isinstance(requester, User) else 'service'
         scope_filter = self.get_scope_filter('tokens')
-        if user is None or not scope_filter(user, kind):
+        if user is None or not scope_filter(user, kind="user"):
             raise web.HTTPError(
                 403,
                 f"{kind.title()} {user_name} not found or no permissions to generate tokens",
@@ -673,6 +683,8 @@ class UserServerAPIHandler(APIHandler):
     @needs_scope('delete:servers')
     async def delete(self, user_name, server_name=''):
         user = self.find_user(user_name)
+        if user is None:
+            raise web.HTTPError(404)
         options = self.get_json_body()
         remove = (options or {}).get('remove', False)
 
@@ -867,15 +879,14 @@ class SpawnProgressAPIHandler(APIHandler):
                 failed_event['message'] = "Spawn cancelled"
             elif f and f.done() and f.exception():
                 exc = f.exception()
-                message = getattr(exc, "jupyterhub_message", str(exc))
+                message, html_message = format_exception(exc)
                 failed_event['message'] = f"Spawn failed: {message}"
-                html_message = getattr(exc, "jupyterhub_html_message", "")
                 if html_message:
                     failed_event['html_message'] = html_message
-                await self.send_event(failed_event)
-                return
             else:
                 raise web.HTTPError(400, "%s is not starting...", spawner._log_name)
+            await self.send_event(failed_event)
+            return
 
         # retrieve progress events from the Spawner
         async with aclosing(
@@ -908,9 +919,8 @@ class SpawnProgressAPIHandler(APIHandler):
                 failed_event['message'] = "Spawn cancelled"
             elif f and f.done() and f.exception():
                 exc = f.exception()
-                message = getattr(exc, "jupyterhub_message", str(exc))
+                message, html_message = format_exception(exc)
                 failed_event['message'] = f"Spawn failed: {message}"
-                html_message = getattr(exc, "jupyterhub_html_message", "")
                 if html_message:
                     failed_event['html_message'] = html_message
             else:
@@ -1036,7 +1046,7 @@ class ActivityAPIHandler(APIHandler):
                         user.name,
                         server_name,
                         isoformat(last_activity),
-                        isoformat(user.last_activity),
+                        isoformat(spawner.last_activity),
                     )
 
         self.db.commit()

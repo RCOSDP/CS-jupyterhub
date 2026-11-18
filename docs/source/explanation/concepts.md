@@ -88,7 +88,7 @@ The following authenticators are included with JupyterHub:
   of a ssh server, but providing a web-browser based way to access the
   machine.
 
-There are [plenty of others to choose from](https://github.com/jupyterhub/jupyterhub/wiki/Authenticators).
+There are [plenty of others to choose from](authenticators-reference).
 You can connect to almost any other existing service to manage your
 users. You either use all users from this other service (e.g. your
 company), or enable only the allowed users (e.g. your group's
@@ -409,7 +409,7 @@ good ways to get started, but if you have custom needs, eventually it
 may become hard to adapt them to your requirements.
 
 - [**Zero to JupyterHub with
-  Kubernetes**](https://zero-to-jupyterhub.readthedocs.io/) installs
+  Kubernetes**](https://z2jh.jupyter.org/) installs
   an entire scaleable system using Kubernetes. Uses KubeSpawner,
   ....Authenticator, ....
 
@@ -417,7 +417,7 @@ may become hard to adapt them to your requirements.
   using SystemdSpawner and NativeAuthenticator (which manages users
   itself).
 
-- [**JupyterHub the hard way**](https://github.com/jupyterhub/jupyterhub-the-hard-way/blob/master/docs/installation-guide-hard.md)
+- [**JupyterHub the hard way**](https://github.com/jupyterhub/jupyterhub-the-hard-way/blob/HEAD/docs/installation-guide-hard.md)
   takes you through everything yourself. It is a natural companion to
   this guide, since you get to experience every little bit.
 
