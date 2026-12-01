@@ -30,6 +30,7 @@ MANIFEST
 .coverage
 .coverage.*
 htmlcov
+browser-videos
 .idea/
 .vscode/
 .pytest_cache
