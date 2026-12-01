@@ -139,7 +139,7 @@ paths:
           description: |
             Sort users by this key (new in JupyterHub 5.0).
             Default: `id` (opaque but stable internal order).
-            Supported fields: `id`, `name`, `last_activity`.
+            Supported fields: `id`, `name`, `last_activity`, `mail_address`.
             Results will be in ascending order.
             Descending order can be requested with a `-` prefix,
             e.g. `sort=-last_activity` for most recently active users first.

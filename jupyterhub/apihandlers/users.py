@@ -105,12 +105,12 @@ class UserListAPIHandler(APIHandler):
 
         offset, limit = self.get_api_pagination()
 
-        if sort in {"id", "name", "last_activity"}:
+        if sort in {"id", "name", "last_activity", "mail_address"}:
             sort_column = getattr(orm.User, sort)
         else:
             raise web.HTTPError(
                 400,
-                f"sort must be 'id', 'name', or 'last_activity', not '{sort_by_param}'",
+                f"sort must be 'id', 'name', 'last_activity', or 'mail_address', not '{sort_by_param}'",
             )
 
         # NULL is sorted inconsistently, so make it explicit
