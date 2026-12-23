@@ -45,6 +45,7 @@ import os
 import shlex
 import shutil
 from subprocess import Popen
+from urllib.parse import unquote, urlparse, urlunparse
 
 from traitlets import (
     Any,
@@ -198,9 +199,27 @@ class Service(LoggingConfigurable):
     name = Unicode(
         help="""The name of the service.
 
-        If the service has an http endpoint, it
+        If the service has an http endpoint, it will be proxied under this name.
         """
     ).tag(input=True)
+
+    @validate("name")
+    def _validate_service_name(self, proposal):
+        name = proposal.value
+        unquoted = unquote(name)
+        if unquoted != name:
+            raise ValueError("Services cannot have escaped names")
+
+        if "/" in name:
+            raise ValueError("Service names must not contain '/'")
+        if not name:
+            raise ValueError("Service names must not be empty")
+        if set(name) == {"."}:
+            raise ValueError("Service names must not be relative path components")
+        if name != name.strip():
+            raise ValueError("Service names must not start or end with space")
+        return name
+
     admin = Bool(False, help="Does the service need admin-access to the Hub API?").tag(
         input=True
     )
@@ -421,22 +440,46 @@ class Service(LoggingConfigurable):
         if not self.managed:
             raise RuntimeError(f"Cannot start unmanaged service {self}")
         self.log.info("Starting service %r: %r", self.name, self.command)
+
+        hub = self.hub
+
         env = {}
         env.update(self.environment)
+        spawn_kwargs = {}
+
+        if self.app.public_url:
+            # strip path part, just the proto://host[:port]
+            hub_public_origin = urlunparse(
+                urlparse(self.app.public_url)._replace(path="")
+            )
+            spawn_kwargs["public_hub_url"] = url_path_join(
+                hub_public_origin, hub.base_url
+            )
+        else:
+            hub_public_origin = None
 
         env['JUPYTERHUB_SERVICE_NAME'] = self.name
         if self.url:
             env['JUPYTERHUB_SERVICE_URL'] = self.url
             env['JUPYTERHUB_SERVICE_PREFIX'] = self.server.base_url
 
-        hub = self.hub
+            # set public url
+            public_origin = self.host or hub_public_origin
+            if public_origin:
+                spawn_kwargs["public_url"] = url_path_join(
+                    public_origin, self.server.base_url
+                )
+
         if self.hub.ip in ('', '0.0.0.0', '::'):
             # if the Hub is listening on all interfaces,
             # tell services to connect via localhost
             # since they are always local subprocesses
             hub = copy.deepcopy(self.hub)
             hub.connect_url = ''
-            hub.connect_ip = '127.0.0.1'
+            if self.hub.ip and ":" in self.hub.ip:
+                hub.connect_ip = "::1"
+            else:
+                hub.connect_ip = "127.0.0.1"
 
         self.spawner = _ServiceSpawner(
             cmd=self.command,
@@ -453,6 +496,7 @@ class Service(LoggingConfigurable):
             internal_ssl=self.app.internal_ssl,
             internal_certs_location=self.app.internal_certs_location,
             internal_trust_bundles=self.app.internal_trust_bundles,
+            **spawn_kwargs,
         )
         if self.spawner.internal_ssl:
             self.spawner.cert_paths = await self.spawner.create_certs()

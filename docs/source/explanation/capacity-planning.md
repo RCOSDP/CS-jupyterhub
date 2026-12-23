@@ -68,7 +68,7 @@ but elastic resources (like [zero-to-jupyterhub][]) tend to provide **lower over
 (especially when deployed with monitoring allowing cost optimizations over time),
 but which are **less predictable**.
 
-[the-littlest-jupyterhub]: https://the-littlest-jupyterhub.readthedocs.io
+[the-littlest-jupyterhub]: https://tljh.jupyter.org
 
 [zero-to-jupyterhub]: https://z2jh.jupyter.org
 
@@ -208,7 +208,7 @@ mybinder.org node CPU usage is low with 50-150 users sharing just 8 cores
 
 ### Concurrent users and culling idle servers
 
-Related to [][idleness], all of these resource consumptions and limits are calculated based on **concurrently active users**,
+Related to [](idleness), all of these resource consumptions and limits are calculated based on **concurrently active users**,
 not total users.
 You might have 10,000 users of your JupyterHub deployment, but only 100 of them running at any given time.
 That 100 is the main number you need to use for your capacity planning.

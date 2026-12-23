@@ -286,20 +286,25 @@ class BaseHandler(RequestHandler):
         """
         # cases:
         # 1. logged in, session id (session_id:user_id)
-        # 2. logged in, no session id (anonymous_id:user_id)
+        # 2. logged in, no session id (shouldn't happen!) sets new session id, same as 1.
         # 3. not logged in, session id (session_id:anonymous_id)
         # 4. no cookies at all, use single anonymous value (:anonymous_id)
         session_id = self.get_session_cookie()
         if self.current_user:
             if isinstance(self.current_user, User):
                 user_id = self.current_user.cookie_id
+                if not session_id:
+                    # this shouldn't happen if cookie-authenticated
+                    self.log.warning(
+                        "session id not set for %s, setting a new one",
+                        self.current_user.name,
+                    )
+                    self.set_session_cookie()
+                    session_id = self._session_id
             else:
                 # this shouldn't happen, but may if e.g. a Service attempts to fetch a page,
                 # which usually won't work, but this method should not be what raises
-                user_id = ""
-            if not session_id:
-                # no session id, use non-portable anonymous id
-                session_id = _anonymous_xsrf_id(self)
+                user_id = session_id = ""
         else:
             # not logged in yet, use non-portable anonymous id
             user_id = _anonymous_xsrf_id(self)
@@ -506,6 +511,7 @@ class BaseHandler(RequestHandler):
             # have cookie, but it's not valid. Clear it and start over.
             clear()
             return
+
         # update user activity
         if self._record_activity(user):
             self.db.commit()
@@ -519,7 +525,12 @@ class BaseHandler(RequestHandler):
 
     def get_current_user_cookie(self):
         """get_current_user from a cookie token"""
-        return self._user_for_cookie(self.hub.cookie_name)
+        user = self._user_for_cookie(self.hub.cookie_name)
+        if user and not self.get_session_cookie():
+            # make sure session cookie is set for cookie-authenticated requests
+            self.log.debug("Setting new session id for %s", user.name)
+            self.set_session_cookie()
+        return user
 
     async def get_current_user(self):
         """get current username"""
@@ -708,6 +719,8 @@ class BaseHandler(RequestHandler):
 
         Returns None if no session id is stored
         """
+        if hasattr(self, "_session_id"):
+            return self._session_id
         return self.get_cookie(SESSION_COOKIE_NAME, None)
 
     def set_session_cookie(self):
@@ -819,6 +832,8 @@ class BaseHandler(RequestHandler):
             # treat absolute URLs for our host as absolute paths:
             # below, redirects that aren't strictly paths are rejected
             next_url = parsed_next_url.path
+            # make sure path is handled as a path, not a `//host/path` url
+            next_url = "/" + next_url.lstrip("/")
             if parsed_next_url.query:
                 next_url = next_url + '?' + parsed_next_url.query
             if parsed_next_url.fragment:
@@ -992,9 +1007,11 @@ class BaseHandler(RequestHandler):
         else:
             self.statsd.incr('login.failure')
             self.statsd.timing('login.authenticate.failure', auth_timer.ms)
-            self.log.warning(
-                "Failed login for %s", (data or {}).get('username', 'unknown user')
-            )
+            log_username = username = (data or {}).get('username', 'unknown user')
+            # username failed login, don't log full invalid user input
+            if len(username) > 32:
+                log_username = f"{username[:16]}...({len(username)} chars)"
+            self.log.warning("Failed login for %r", log_username)
 
     # ---------------------------------------------------------------
     # spawning-related
@@ -1077,10 +1094,12 @@ class BaseHandler(RequestHandler):
             # round suggestion to nicer human value (nearest 10 seconds or minute)
             if retry_time <= 90:
                 # round human seconds up to nearest 10
-                human_retry_time = "%i0 seconds" % math.ceil(retry_time / 10.0)
+                delay = math.ceil(retry_time / 10.0)
+                human_retry_time = f"{delay}0 seconds"
             else:
                 # round number of minutes
-                human_retry_time = "%i minutes" % round(retry_time / 60.0)
+                delay = round(retry_time / 60.0)
+                human_retry_time = f"{delay} minutes"
 
             self.log.warning(
                 '%s pending spawns, throttling. Suggested retry in %s seconds.',
@@ -1115,12 +1134,12 @@ class BaseHandler(RequestHandler):
         self.log.debug(
             "%i%s concurrent spawns",
             spawn_pending_count,
-            '/%i' % concurrent_spawn_limit if concurrent_spawn_limit else '',
+            f'/{concurrent_spawn_limit}' if concurrent_spawn_limit else '',
         )
         self.log.debug(
             "%i%s active servers",
             active_count,
-            '/%i' % active_server_limit if active_server_limit else '',
+            f'/{active_server_limit}' if active_server_limit else '',
         )
 
         spawner = user.spawners[server_name]
@@ -1262,6 +1281,20 @@ class BaseHandler(RequestHandler):
                     status=ServerSpawnStatus.failure
                 ).observe(time.perf_counter() - spawn_start_time)
 
+                # if it stopped, give the original spawn future a second chance to raise
+                # this avoids storing the generic 500 error as the spawn failure,
+                # when the original may be more informative
+                try:
+                    await asyncio.wait_for(
+                        asyncio.shield(finish_spawn_future), timeout=1
+                    )
+                except TimeoutError:
+                    pass
+
+                if finish_spawn_future.exception():
+                    # raise original exception if it already failed
+                    await finish_spawn_future
+
                 raise web.HTTPError(
                     500,
                     f"Spawner failed to start [status={status}]. The logs for {spawner._log_name} may contain details.",
@@ -1326,6 +1359,22 @@ class BaseHandler(RequestHandler):
         spawner = user.spawners[server_name]
         if spawner.pending:
             raise RuntimeError(f"{spawner._log_name} pending {spawner.pending}")
+
+        if self.authenticator.refresh_pre_stop:
+            auth_user = await self.refresh_auth(user, force=True)
+            if auth_user is None:
+                if (
+                    self.current_user.kind == "user"
+                    and self.current_user.name == user.name
+                ):
+                    raise web.HTTPError(
+                        403, "auth has expired for %s, login again", user.name
+                    )
+                else:
+                    self.log.warning(
+                        "User %s may have stale auth info. Stopping anyway.", user.name
+                    )
+
         # set user._stop_pending before doing anything async
         # to avoid races
         spawner._stop_pending = True
@@ -1485,8 +1534,15 @@ class BaseHandler(RequestHandler):
 
     def write_error(self, status_code, **kwargs):
         """render custom error pages"""
+        # it is possible (rare) to send an error before .prepare() is called
+        # this is generally only for malformed requests at the HTTP-level
+        if not hasattr(self, '_jupyterhub_user'):
+            self._jupyterhub_user = None
+            self._resolve_roles_and_scopes()
+
         exc_info = kwargs.get('exc_info')
         message = ''
+        message_html = ''
         exception = None
         status_message = responses.get(status_code, 'Unknown HTTP Error')
         if exc_info:
@@ -1496,11 +1552,16 @@ class BaseHandler(RequestHandler):
                 message = exception.log_message % exception.args
             except Exception:
                 pass
+            # allow custom html messages
+            message_html = getattr(exception, "jupyterhub_html_message", "")
 
             # construct the custom reason, if defined
             reason = getattr(exception, 'reason', '')
             if reason:
                 message = reasons.get(reason, reason)
+
+            # get special jupyterhub_message, if defined
+            message = getattr(exception, "jupyterhub_message", message)
 
         if exception and isinstance(exception, SQLAlchemyError):
             self.log.warning("Rolling back session due to database error %s", exception)
@@ -1511,6 +1572,7 @@ class BaseHandler(RequestHandler):
             status_code=status_code,
             status_message=status_message,
             message=message,
+            message_html=message_html,
             extra_error_html=getattr(self, 'extra_error_html', ''),
             exception=exception,
         )
@@ -1627,7 +1689,7 @@ class UserUrlHandler(BaseHandler):
 
     def _fail_api_request(self, user_name='', server_name=''):
         """Fail an API request to a not-running server"""
-        self.log.warning(
+        self.log.debug(
             "Failing suspected API request to not-running server: %s", self.request.path
         )
 

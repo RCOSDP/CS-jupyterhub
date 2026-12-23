@@ -391,11 +391,13 @@ class User:
             )
             .all()
         )
+
         for stripped_role in managed_stripped_roles:
             if (
                 not stripped_role.users
                 and not stripped_role.services
                 and not stripped_role.groups
+                and not stripped_role.name in self.settings.get('config_role_names')
             ):
                 self.db.delete(stripped_role)
 
@@ -786,7 +788,7 @@ class User:
         if handler:
             await self.refresh_auth(handler)
 
-        base_url = url_path_join(self.base_url, url_escape_path(server_name)) + '/'
+        base_url = url_path_join(self.base_url, url_escape_path(server_name), "/")
 
         orm_server = orm.Server(base_url=base_url)
         db.add(orm_server)
@@ -877,8 +879,7 @@ class User:
                 api_token,
                 url_path_join(self.url, url_escape_path(server_name), 'oauth_callback'),
                 allowed_scopes=allowed_scopes,
-                description="Server at %s"
-                % (url_path_join(self.base_url, server_name) + '/'),
+                description=f"Server at {url_path_join(self.base_url, server_name, '/')}",
             )
             spawner.orm_spawner.oauth_client = oauth_client
         db.commit()
@@ -905,6 +906,7 @@ class User:
             # wait for spawner.start to return
             # run optional preparation work to bootstrap the notebook
             await spawner.apply_group_overrides()
+            await spawner._run_apply_user_options(spawner.user_options)
             await maybe_future(spawner.run_pre_spawn_hook())
             if self.settings.get('internal_ssl'):
                 self.log.debug("Creating internal SSL certs for %s", spawner._log_name)
@@ -920,19 +922,16 @@ class User:
             await asyncio.wait_for(f, timeout=spawner.start_timeout)
             url = f.result()
             if url:
-                # get ip, port info from return value of start()
-                if isinstance(url, str):
-                    # >= 0.9 can return a full URL string
-                    pass
-                else:
-                    # >= 0.7 returns (ip, port)
+                # get url from return value of start()
+                if not isinstance(url, str):
+                    # older Spawners return (ip, port)
                     proto = 'https' if self.settings['internal_ssl'] else 'http'
-
+                    ip, port = url
                     # check if spawner returned an IPv6 address
-                    if ':' in url[0]:
-                        url = '%s://[%s]:%i' % ((proto,) + url)
-                    else:
-                        url = '%s://%s:%i' % ((proto,) + url)
+                    if ':' in ip:
+                        # ipv6 needs [::] in url
+                        ip = f'[{ip}]'
+                    url = f'{proto}://{ip}:{int(port)}'
                 urlinfo = urlparse(url)
                 server.proto = urlinfo.scheme
                 server.ip = urlinfo.hostname
@@ -1003,6 +1002,12 @@ class User:
                 )
                 e.reason = 'timeout'
                 self.settings['statsd'].incr('spawner.failure.timeout')
+            elif isinstance(e, web.HTTPError):
+                # avoid logging noisy traceback on HTTPError,
+                # since this should be informative and will be relayed to the user
+                self.log.error(f"Error starting {self.name}'s server: {e}")
+                self.settings['statsd'].incr('spawner.failure.error')
+                e.reason = 'error'
             else:
                 self.log.exception(
                     f"Unhandled error starting {self.name}'s server: {e}"

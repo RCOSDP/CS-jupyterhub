@@ -32,7 +32,7 @@ from dateutil.parser import parse as parse_date
 from jinja2 import ChoiceLoader, Environment, FileSystemLoader, PrefixLoader
 from jupyter_events.logger import EventLogger
 from sqlalchemy.exc import OperationalError, SQLAlchemyError
-from sqlalchemy.orm import joinedload
+from sqlalchemy.orm import selectinload
 from tornado import gen, web
 from tornado.httpclient import AsyncHTTPClient
 from tornado.ioloop import IOLoop, PeriodicCallback
@@ -78,6 +78,7 @@ from .metrics import (
     TOTAL_USERS,
     PeriodicMetricsCollector,
 )
+from .notifier import DummyNotifier, Notifier
 from .oauth.provider import make_provider
 from .objects import Hub, Server
 from .proxy import ConfigurableHTTPProxy, Proxy
@@ -97,20 +98,6 @@ from .utils import (
     url_path_join,
     utcnow,
 )
-from .metrics import HUB_STARTUP_DURATION_SECONDS
-from .metrics import INIT_SPAWNERS_DURATION_SECONDS
-from .metrics import RUNNING_SERVERS
-from .metrics import TOTAL_USERS
-
-# classes for config
-from .auth import Authenticator, PAMAuthenticator
-from .crypto import CryptKeeper
-from .spawner import Spawner, LocalProcessSpawner
-from .objects import Hub, Server
-from .notifier import Notifier, DummyNotifier
-
-# For faking stats
-from .emptyclass import EmptyClass
 
 common_aliases = {
     'log-level': 'Application.log_level',
@@ -252,7 +239,7 @@ class UpgradeDB(Application):
         hub = JupyterHub(parent=self)
         hub.load_config_file(hub.config_file)
         self.log = hub.log
-        dbutil.upgrade_if_needed(hub.db_url, log=self.log)
+        dbutil.upgrade_if_needed(hub.db_url, log=self.log, db_kwargs=hub.db_kwargs)
 
 
 class JupyterHub(Application):
@@ -1601,6 +1588,11 @@ class JupyterHub(Application):
 
     handlers = List()
 
+    config_role_names = List(
+        [],
+        help="Cached list of authenticator-managed roles loaded by load_managed_roles on startup",
+    )
+
     _log_formatter_cls = CoroutineLogFormatter
     http_server = None
     proxy_process = None
@@ -1714,7 +1706,11 @@ class JupyterHub(Application):
         """add a url prefix to handlers"""
         for i, tup in enumerate(handlers):
             lis = list(tup)
-            lis[0] = url_path_join(prefix, tup[0])
+            if tup[0]:
+                lis[0] = url_path_join(prefix, tup[0])
+            else:
+                # the '' route should match /prefix not /prefix/
+                lis[0] = prefix.rstrip("/")
             handlers[i] = tuple(lis)
         return handlers
 
@@ -1946,6 +1942,12 @@ class JupyterHub(Application):
                 remove_existing=self.recreate_internal_certs,
             )
 
+            # If any external CAs were specified in external_ssl_authorities
+            # add records of them to Certipy's store. Update before we build
+            # the internal trust bundles, so that any external CAs are included
+            # in the trust bundles.
+            self.internal_ssl_authorities.update(self.external_ssl_authorities)
+
             # Here we define how trust should be laid out per each component
             self.internal_ssl_components_trust = {
                 'hub-ca': list(self.internal_ssl_authorities.keys()),
@@ -1957,9 +1959,6 @@ class JupyterHub(Application):
 
             hub_name = 'hub-ca'
 
-            # If any external CAs were specified in external_ssl_authorities
-            # add records of them to Certipy's store.
-            self.internal_ssl_authorities.update(self.external_ssl_authorities)
             for authority, files in self.internal_ssl_authorities.items():
                 if files:
                     self.log.info("Adding CA for %s", authority)
@@ -1971,7 +1970,11 @@ class JupyterHub(Application):
                 self.internal_ssl_components_trust
             )
 
-            default_alt_names = ["IP:127.0.0.1", "DNS:localhost"]
+            default_alt_names = [
+                "IP:127.0.0.1",
+                "IP:0:0:0:0:0:0:0:1",
+                "DNS:localhost",
+            ]
             if self.subdomain_host:
                 default_alt_names.append(
                     f"DNS:{urlparse(self.subdomain_host).hostname}"
@@ -2025,12 +2028,16 @@ class JupyterHub(Application):
 
             # Configure the AsyncHTTPClient. This will affect anything using
             # AsyncHTTPClient.
-            ssl_context = make_ssl_context(
-                self.internal_ssl_key,
-                self.internal_ssl_cert,
-                cafile=self.internal_ssl_ca,
+            # can't use ssl_options in case of pycurl
+            AsyncHTTPClient.configure(
+                AsyncHTTPClient.configured_class(),
+                defaults=dict(
+                    ca_certs=self.internal_ssl_ca,
+                    client_key=self.internal_ssl_key,
+                    client_cert=self.internal_ssl_cert,
+                    validate_cert=True,
+                ),
             )
-            AsyncHTTPClient.configure(None, defaults={"ssl_options": ssl_context})
 
     def init_db(self):
         """Create the database connection"""
@@ -2046,7 +2053,9 @@ class JupyterHub(Application):
             db_log_url = self.db_url
         self.log.debug("Connecting to db: %s", db_log_url)
         if self.upgrade_db:
-            dbutil.upgrade_if_needed(self.db_url, log=self.log)
+            dbutil.upgrade_if_needed(
+                self.db_url, log=self.log, db_kwargs=self.db_kwargs
+            )
 
         try:
             self.session_factory = orm.new_session_factory(
@@ -2383,10 +2392,9 @@ class JupyterHub(Application):
             for role in managed_roles:
                 role['managed_by_auth'] = True
             roles_to_load.extend(managed_roles)
-
         self.log.debug('Loading roles into database')
         default_roles = roles.get_default_roles()
-        config_role_names = [r['name'] for r in roles_to_load]
+        self.config_role_names = [r['name'] for r in roles_to_load]
 
         default_roles_dict = {role["name"]: role for role in default_roles}
         init_roles = []
@@ -2405,7 +2413,7 @@ class JupyterHub(Application):
                 role_spec = merged_role_spec
 
             # Check for duplicates
-            if config_role_names.count(role_name) > 1:
+            if self.config_role_names.count(role_name) > 1:
                 raise ValueError(
                     f"Role {role_name} multiply defined. Please check the `load_roles` configuration"
                 )
@@ -3130,18 +3138,24 @@ class JupyterHub(Application):
         # we are only interested in the ones associated with a Spawner
         check_futures = []
 
-        for orm_user, orm_spawner in (
-            self.db.query(orm.User, orm.Spawner)
-            # join filters out any Users with no Spawners
-            .join(orm.Spawner, orm.User._orm_spawners)
-            # this gets Users with *any* active server
+        for orm_spawner in (
+            self.db.query(orm.Spawner)
+            # filter out spawners that aren't running
             .filter(orm.Spawner.server != None)
             # pre-load relationships to avoid O(N active servers) queries
             .options(
-                joinedload(orm.User._orm_spawners),
-                joinedload(orm.Spawner.server),
+                # needs to be joinedload or selectinload,
+                # not contains_eager to avoid excluding stopped servers servers from the db session
+                # avoid joinedload on user_id which is degenerate,
+                # so selectinload it is
+                # make sure server->user relationship is loaded
+                selectinload(orm.Spawner.user),
+                # make sure users' _other_ spawners are also loaded
+                selectinload(orm.Spawner.user, orm.User._orm_spawners),
             )
+            .populate_existing()
         ):
+            orm_user = orm_spawner.user
             # instantiate Spawner wrapper and check if it's still alive
             # spawner should be running
             user = self.users[orm_user]
@@ -3333,6 +3347,7 @@ class JupyterHub(Application):
             eventlog=self.eventlog,
             app=self,
             xsrf_cookies=True,
+            config_role_names=self.config_role_names,
         )
         # allow configured settings to have priority
         settings.update(self.tornado_settings)
@@ -3370,7 +3385,7 @@ class JupyterHub(Application):
         if self.pid_file:
             self.log.debug("Writing PID %i to %s", pid, self.pid_file)
             with open(self.pid_file, 'w') as f:
-                f.write('%i' % pid)
+                f.write(str(pid))
 
     @catch_config_error
     async def initialize(self, *args, **kwargs):
@@ -3928,6 +3943,10 @@ class JupyterHub(Application):
             tasks = [t for t in asyncio.all_tasks()]
             for t in tasks:
                 self.log.debug("Task status: %s", t)
+        self._stop_event_loop()
+
+    def _stop_event_loop(self):
+        """In a method to allow tests to not do this"""
         asyncio.get_event_loop().stop()
 
     def stop(self):

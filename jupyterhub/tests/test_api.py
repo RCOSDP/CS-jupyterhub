@@ -15,6 +15,7 @@ import pytest
 from dateutil.parser import parse as parse_date
 from pytest import fixture, mark
 from tornado.httputil import url_concat
+from tornado.web import HTTPError
 
 import jupyterhub
 
@@ -98,6 +99,19 @@ async def test_post_content_type(app, content_type, status):
         cookies=cookies,
     )
     assert r.status_code == status
+
+
+async def test_invalid_utf8_json_returns_400(app):
+    """Sending invalid-UTF8 bytes with Content-Type: application/json should return 400."""
+    # send invalid UTF-8 bytes as application/json
+    r = await api_request(
+        app,
+        'users',
+        method='post',
+        data=b'\xff\xfe',
+        headers={'Content-Type': 'application/json'},
+    )
+    assert r.status_code == 400
 
 
 @mark.parametrize("xsrf_in_url", [True, False, "invalid"])
@@ -1042,7 +1056,7 @@ async def test_user_make_admin(app, create_user_with_scopes, is_admin):
 @mark.user
 @mark.parametrize("requester_is_admin", [True, False])
 @mark.parametrize("user_is_admin", [True, False])
-async def test_user_set_name(
+async def test_user_rename(
     app, user, create_user_with_scopes, requester_is_admin, user_is_admin
 ):
     db = app.db
@@ -1051,13 +1065,14 @@ async def test_user_set_name(
     user.admin = user_is_admin
     db.commit()
     new_name = new_username()
+    request_name = new_name.upper()  # test normalization
 
     r = await api_request(
         app,
         'users',
         user.name,
         method='patch',
-        data=json.dumps({'name': new_name}),
+        data=json.dumps({'name': request_name}),
         name=requester.name,
     )
     if requester_is_admin or not user_is_admin:
@@ -1069,6 +1084,43 @@ async def test_user_set_name(
     assert renamed is not None
     assert renamed.name == new_name
     assert renamed.id == user.id
+
+
+async def test_user_no_name_change(app, user):
+    username = user.name
+    r = await api_request(
+        app,
+        'users',
+        user.name,
+        method='patch',
+        data=json.dumps({'name': username, "admin": True}),
+    )
+    assert user.name == username
+    found = find_user(app.db, username)
+    assert found is not None
+    assert user.admin is True
+
+
+@pytest.mark.parametrize(
+    "new_name",
+    [
+        "in/valid",
+        "exists",
+    ],
+)
+async def test_user_rename_invalid(app, user, new_name):
+    db = app.db
+    if new_name == "exists":
+        add_user(app.db, app, name=new_name)
+
+    r = await api_request(
+        app,
+        'users',
+        user.name,
+        method='patch',
+        data=json.dumps({'name': new_name}),
+    )
+    assert r.status_code == 400
 
 
 @mark.user
@@ -1374,8 +1426,40 @@ async def test_bad_spawn(app, bad_spawn):
     assert not getattr(spawner, 'reused', False)
 
 
+async def test_spawn_error_log(app, bad_spawn, caplog):
+    db = app.db
+    name = "castor"
+    user = add_user(db, app=app, name=name)
+
+    def pre_spawn_http(spawner):
+        raise HTTPError(418, "Teapot alert!")
+
+    def pre_spawn_unhandled(spawner):
+        raise ValueError("Not on my watch")
+
+    with mock.patch.dict(app.config.Spawner, {"pre_spawn_hook": pre_spawn_http}):
+        r = await api_request(app, 'users', name, 'server', method='post')
+    assert r.status_code == 418
+    assert "Traceback" not in caplog.text
+    assert r.json() == {"status": 418, "message": "Teapot alert!"}
+
+    with mock.patch.dict(app.config.Spawner, {"pre_spawn_hook": pre_spawn_unhandled}):
+        r = await api_request(app, 'users', name, 'server', method='post')
+    assert r.status_code == 500
+    assert r.json() == {"status": 500, "message": "error"}
+    # unhandled error logs a traceback
+    assert "Traceback" in caplog.text
+    # unhandled error logs a traceback
+    assert "Not on my watch" in caplog.text
+
+
 async def test_spawn_nosuch_user(app):
-    r = await api_request(app, 'users', "nosuchuser", 'server', method='post')
+    r = await api_request(app, 'users', 'nosuchuser', 'server', method='post')
+    assert r.status_code == 404
+
+
+async def test_stop_nosuch_user(app):
+    r = await api_request(app, 'users', 'nosuchuser', 'server', method='delete')
     assert r.status_code == 404
 
 
@@ -2369,13 +2453,15 @@ async def test_auth_managed_groups(request, app, group, user):
     app.authenticator.manage_groups = True
     request.addfinalizer(lambda: setattr(app.authenticator, "manage_groups", False))
     # create groups
-    r = await api_request(app, 'groups', method='post')
-    assert r.status_code == 400
+    r = await api_request(
+        app,
+        'groups',
+        method='post',
+        data=json.dumps({"groups": {"groupname": [user.name]}}),
+    )
+    assert r.status_code == 201
     r = await api_request(app, 'groups/newgroup', method='post')
-    assert r.status_code == 400
-    # delete groups
-    r = await api_request(app, f'groups/{group.name}', method='delete')
-    assert r.status_code == 400
+    assert r.status_code == 201
     # add users to group
     r = await api_request(
         app,
@@ -2383,7 +2469,7 @@ async def test_auth_managed_groups(request, app, group, user):
         method='post',
         data=json.dumps({"users": [user.name]}),
     )
-    assert r.status_code == 400
+    assert r.status_code == 200
     # remove users from group
     r = await api_request(
         app,
@@ -2391,7 +2477,10 @@ async def test_auth_managed_groups(request, app, group, user):
         method='delete',
         data=json.dumps({"users": [user.name]}),
     )
-    assert r.status_code == 400
+    assert r.status_code == 200
+    # delete groups
+    r = await api_request(app, f'groups/{group.name}', method='delete')
+    assert r.status_code == 204
 
 
 # -----------------

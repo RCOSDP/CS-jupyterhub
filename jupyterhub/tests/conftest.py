@@ -102,7 +102,7 @@ def ssl_tmpdir(tmpdir_factory):
 
 
 @fixture(scope='module')
-async def app(request, io_loop, ssl_tmpdir):
+async def app(request, ssl_tmpdir):
     """Mock a jupyterhub app for testing"""
     mocked_app = None
     ssl_enabled = getattr(
@@ -170,87 +170,69 @@ async def io_loop(request):
     The main reason to depend on this fixture is to ensure your cleanup
     happens before the io_loop is closed.
     """
+    warn(
+        "jupyterhub's io_loop fixture is deprecated. Use async fixtures to get the event loop.",
+        DeprecationWarning,
+    )
     io_loop = AsyncIOMainLoop()
     event_loop = asyncio.get_running_loop()
     assert asyncio.get_event_loop() is event_loop
     assert io_loop.asyncio_loop is event_loop
-
-    def _close():
-        # cleanup everything
-        try:
-            event_loop.run_until_complete(event_loop.shutdown_asyncgens())
-        except (asyncio.CancelledError, RuntimeError):
-            pass
-        io_loop.close(all_fds=True)
-
-        # workaround pytest-asyncio trying to cleanup after loop is closed
-        # problem introduced in pytest-asyncio 0.25.2
-        def noop(*args, **kwargs):
-            warn("Loop used after close...", RuntimeWarning, stacklevel=2)
-            return
-
-        event_loop.run_until_complete = noop
-
-    request.addfinalizer(_close)
     return io_loop
 
 
 @fixture(autouse=True)
-async def cleanup_after(request, io_loop):
+async def cleanup_after(request):
     """function-scoped fixture to shutdown user servers
 
     allows cleanup of servers between tests
     without having to launch a whole new app
-
-    depends on io_loop to ensure it runs before things are closed.
     """
 
-    try:
-        yield
-    finally:
-        if _db is not None:
-            # cleanup after failed transactions
-            _db.rollback()
+    yield
+    if _db is not None:
+        # cleanup after failed transactions
+        _db.rollback()
 
-        if not MockHub.initialized():
-            return
-        app = MockHub.instance()
-        if app.db_file.closed:
-            return
+    if not MockHub.initialized():
+        return
+    app = MockHub.instance()
+    if app.db_file.closed:
+        return
 
-        # cleanup users
-        for orm_user in app.db.query(orm.User):
-            user = app.users[orm_user]
-            for name, spawner in list(user.spawners.items()):
-                if spawner.active:
-                    try:
-                        await app.proxy.delete_user(user, name)
-                    except HTTPError:
-                        pass
-                    print(f"Stopping leftover server {spawner._log_name}")
-                    await user.stop(name)
-            if user.name not in {'admin', 'user'}:
-                app.log.debug(f"Deleting test user {user.name}")
-                app.users.delete(user.id)
-        # delete groups
-        for group in app.db.query(orm.Group):
-            app.log.debug(f"Deleting test group {group.name}")
-            app.db.delete(group)
-        # delete shares
-        for share in app.db.query(orm.Share):
-            app.log.debug(f"Deleting test share {share}")
-            app.db.delete(share)
+    # cleanup users
+    for orm_user in app.db.query(orm.User):
+        user = app.users[orm_user]
+        for name, spawner in list(user.spawners.items()):
+            if spawner.active:
+                try:
+                    await app.proxy.delete_user(user, name)
+                except HTTPError:
+                    pass
+                print(f"Stopping leftover server {spawner._log_name}")
+                await user.stop(name)
+        if user.name not in {'admin', 'user'}:
+            app.log.debug(f"Deleting test user {user.name}")
+            app.users.delete(user.id)
+    # delete groups
+    for group in app.db.query(orm.Group):
+        app.log.debug(f"Deleting test group {group.name}")
+        app.db.delete(group)
+    # delete shares
+    for share in app.db.query(orm.Share):
+        app.log.debug(f"Deleting test share {share}")
+        app.db.delete(share)
 
-        # clear services
-        for name, service in app._service_map.items():
-            if service.managed:
-                service.stop()
-        for orm_service in app.db.query(orm.Service):
-            if orm_service.oauth_client:
-                app.oauth_provider.remove_client(orm_service.oauth_client_id)
-            app.db.delete(orm_service)
-        app._service_map.clear()
-        app.db.commit()
+    # clear services
+    for name, service in app._service_map.items():
+        if service.managed:
+            service.stop()
+    for orm_service in app.db.query(orm.Service):
+        if orm_service.oauth_client:
+            app.oauth_provider.remove_client(orm_service.oauth_client_id)
+        app.db.delete(orm_service)
+    app._service_map.clear()
+    app.db.commit()
 
 
 _username_counter = 0
@@ -372,14 +354,15 @@ async def _mockservice(request, app, name, external=False, url=False):
           (as opposed to headless, API-only).
     """
     spec = {'name': name, 'command': mockservice_cmd, 'admin': True}
+    port = random_port()
     if url:
         if app.internal_ssl:
-            spec['url'] = 'https://127.0.0.1:%i' % random_port()
+            spec['url'] = f'https://127.0.0.1:{port}'
         else:
-            spec['url'] = 'http://127.0.0.1:%i' % random_port()
+            spec['url'] = f'http://127.0.0.1:{port}'
 
     if external:
-        spec['oauth_redirect_uri'] = 'http://127.0.0.1:%i' % random_port()
+        spec['oauth_redirect_uri'] = f'http://127.0.0.1:{port}'
 
     event_loop = asyncio.get_running_loop()
 
